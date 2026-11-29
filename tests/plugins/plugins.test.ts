@@ -1,8 +1,18 @@
+import type * as nodeFs from "node:fs";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+
+const promptOverride: { text?: string | undefined } = vi.hoisted(() => ({}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof nodeFs>();
+  const readFileSync = (...args: Parameters<typeof actual.readFileSync>) =>
+    promptOverride.text !== undefined && String(args[0]).endsWith("prompts/hc-teleport.md") ? promptOverride.text : actual.readFileSync(...args);
+  return { ...actual, readFileSync };
+});
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const read = (path: string): string => readFileSync(join(root, path), "utf8");
@@ -172,5 +182,126 @@ describe("opencode hook", () => {
     const other = { template: "x", description: "y" };
     const config = await runHook({ command: { "hc-teleport": own, other } });
     expect(config.command).toEqual({ "hc-teleport": own, other });
+  });
+});
+
+type V2Command = { name: string; description?: string; execute: (input: { sessionID: string; prompt: { text: string }; delivery: string }) => Promise<void> };
+type V2Skill = { id: string; name: string; description?: string; path: string; content: string };
+type V2Prompt = { sessionID: string; text: string; delivery: string; [key: string]: unknown };
+
+const loadV2 = async () => {
+  const definition = (await import("../../packages/hc-teleport-agent/index.ts")).default;
+  expect(definition, "the package's default export").toBeDefined();
+  return definition;
+};
+
+const runSetup = async (skills: V2Skill[] = [], prompts: V2Prompt[] = [], failPrompt = false): Promise<{ commands: V2Command[]; skills: V2Skill[]; prompts: V2Prompt[] }> => {
+  const commands: V2Command[] = [];
+  const ctx = {
+    command: {
+      transform: (cb: (editor: { add: (c: V2Command) => void }) => void): Promise<void> => {
+        cb({ add: (c) => void commands.push(c) });
+        return Promise.resolve();
+      },
+    },
+    skill: {
+      transform: (cb: (editor: { list: () => V2Skill[]; get: (id: string) => V2Skill | undefined; add: (s: V2Skill) => void }) => void): Promise<void> => {
+        cb({ list: () => skills, get: (id) => skills.find((s) => s.id === id), add: (s) => void skills.push(s) });
+        return Promise.resolve();
+      },
+    },
+    session: {
+      prompt: (p: V2Prompt): Promise<void> => {
+        prompts.push(p);
+        return failPrompt ? Promise.reject(new Error("prompt failed")) : Promise.resolve();
+      },
+    },
+  };
+  await (await loadV2()).setup(ctx);
+  return { commands, skills, prompts };
+};
+
+describe("opencode 2 plugin", () => {
+  it("exports a default definition with the id, the same server factory as the named export and a setup", async () => {
+    const plugin = await loadV2();
+    const named = await import("../../packages/hc-teleport-agent/index.ts");
+    expect(plugin.id).toBe("hc-teleport");
+    expect(plugin.server).toBe(named.server);
+    expect(typeof plugin.setup).toBe("function");
+  });
+
+  it("registers exactly one hc-teleport command with the prompt description", async () => {
+    const { commands } = await runSetup();
+    const description = /^description: (.+)$/m.exec(splitFrontmatter(read(piPrompt)).front)?.[1];
+    expect(commands.map((c) => c.name)).toEqual(["hc-teleport"]);
+    expect(commands[0]?.description).toBe(description);
+  });
+
+  it("adds the hc-teleport skill read from SKILL.md to an editor with no skills", async () => {
+    const { skills } = await runSetup();
+    const { front, body } = splitFrontmatter(read(packageSkill));
+    expect(skills).toHaveLength(1);
+    expect(skills[0]).toMatchObject({ id: "hc-teleport", name: "hc-teleport", description: /^description: (.+)$/m.exec(front)?.[1], content: body });
+    expect(skills[0]?.path.startsWith("/")).toBe(true);
+    expect(skills[0]?.path.endsWith("packages/hc-teleport-agent/skills/hc-teleport/SKILL.md")).toBe(true);
+  });
+
+  it("leaves a user's own hc-teleport skill and other skills untouched", async () => {
+    const own = { id: "hc-teleport", name: "hc-teleport", description: "mine", path: "/own/SKILL.md", content: "mine" };
+    const other = { id: "other", name: "other", path: "/o/SKILL.md", content: "x" };
+    const { skills } = await runSetup([own, other]);
+    expect(skills).toEqual([own, other]);
+  });
+
+  it("leaves one hc-teleport skill when setup runs twice on the same editor", async () => {
+    const skills: V2Skill[] = [];
+    await runSetup(skills);
+    await runSetup(skills);
+    expect(skills.filter((s) => s.id === "hc-teleport")).toHaveLength(1);
+  });
+
+  const execute = async (text: string, failPrompt = false): Promise<{ prompts: V2Prompt[]; result: Promise<void> }> => {
+    const { commands, prompts } = await runSetup([], [], failPrompt);
+    const prompt: { text: string; attachments: string[] } = { text, attachments: ["a"] };
+    const result = commands[0]?.execute({ sessionID: "ses_1", prompt, delivery: "steer" }) ?? Promise.reject(new Error("no command"));
+    return { prompts, result };
+  };
+
+  it("prompts the session with the body naming the machine and keeps sessionID, delivery and other prompt fields", async () => {
+    const { prompts, result } = await execute("dev-home");
+    await result;
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toMatchObject({ sessionID: "ses_1", delivery: "steer", attachments: ["a"] });
+    expect(prompts[0]?.text).toContain("named in: dev-home");
+    expect(prompts[0]?.text).not.toContain("$ARGUMENTS");
+  });
+
+  it("replaces the placeholder with an empty string when no arguments are given", async () => {
+    const { prompts, result } = await execute("");
+    await result;
+    expect(prompts[0]?.text).not.toContain("$ARGUMENTS");
+    expect(prompts[0]?.text).toContain("named in: ");
+  });
+
+  it("lands arguments holding replacement patterns verbatim", async () => {
+    const { prompts, result } = await execute("$& $1 $$");
+    await result;
+    expect(prompts[0]?.text).toContain("named in: $& $1 $$");
+  });
+
+  it("replaces every placeholder occurrence when the prompt body holds several", async () => {
+    promptOverride.text = "---\ndescription: d\n---\nfirst $ARGUMENTS, second $ARGUMENTS, third $ARGUMENTS.\n";
+    try {
+      const { prompts, result } = await execute("dev-home");
+      await result;
+      expect(prompts[0]?.text).toBe("first dev-home, second dev-home, third dev-home.\n");
+    } finally {
+      promptOverride.text = undefined;
+    }
+  });
+
+  it("rejects with the session prompt's error when the session prompt rejects", async () => {
+    const { result } = await execute("dev-home", true);
+    await expect(result).rejects.toThrow("prompt failed");
   });
 });

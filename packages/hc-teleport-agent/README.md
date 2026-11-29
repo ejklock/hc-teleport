@@ -10,7 +10,7 @@ Add the package to `opencode.json`:
 { "plugin": ["hc-teleport-agent"] }
 ```
 
-Its `config` hook adds the skill and the `hc-teleport` command. An `hc-teleport` command you define yourself wins.
+On OpenCode 2 its `setup` adds the `hc-teleport` command and skill; on OpenCode 1 its `config` hook adds them. An `hc-teleport` command or skill you define yourself wins.
 
 ## Pi
 
