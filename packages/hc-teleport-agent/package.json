@@ -1,6 +1,6 @@
 {
   "name": "hc-teleport-agent",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Move a Claude Code session to another machine: gives OpenCode and Pi the /hc-teleport command and the hc-teleport skill",
   "license": "MIT",
   "repository": {
