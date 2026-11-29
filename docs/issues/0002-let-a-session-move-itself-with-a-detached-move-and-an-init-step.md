@@ -1,7 +1,7 @@
 ---
 type: Issue
 title: Let a session move itself with a detached move and an init step
-description: <One sentence — the change and its motivation.>
+description: "Let a coding-agent session move itself: a detached `--detach` move, an `init` wizard and a `doctor`, so harness plugins can call the CLI from inside the busy session."
 status: open
 timestamp: 2026-11-14T15:45:31Z
 ---
